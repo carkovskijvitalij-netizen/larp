@@ -1,0 +1,44 @@
+name: Local A8 Windows build
+on:
+  push:
+    branches: [local-a8]
+    paths: ['apply-local-a8.py', 'crates/larp-gpu/src/host/a8_copy.rs', '.github/workflows/local-a8.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply A1 A3 A4 A5 A6 A7 A8
+        shell: bash
+        run: |
+          set -e
+          for p in LOCAL-A1.patch LOCAL-A3.patch LOCAL-A4.patch LOCAL-A5.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          python apply-local-a6.py
+          python apply-local-a7.py
+          python apply-local-a8.py
+          git diff --check
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test GPU library including A8 byte and lifetime oracles
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Test shader translator
+        run: cargo test --locked -p larp-shader --lib
+      - name: Build A8 Zen 3
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a8-zen3
+          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
