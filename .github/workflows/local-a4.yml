@@ -1,0 +1,46 @@
+name: Local A4 Windows build
+on:
+  push:
+    branches: [local-a4]
+    paths: ['LOCAL-A4.patch', '.github/workflows/local-a4.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply A1, A3 and A4 patches
+        shell: bash
+        run: |
+          set -e
+          for p in LOCAL-A1.patch LOCAL-A3.patch LOCAL-A4.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test GPU library (portable)
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build portable release
+        run: cargo build --locked --release -p larp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a4-portable
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build Zen 3 release (target only)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a4-zen3
+          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
