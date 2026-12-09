@@ -123,8 +123,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     uint _10272 = c.geometry; // triangle +48 >> 8 (0x24E8; instance +60, 0x24B8, only its base)
     uint _10278 = _10272 + _10176; // r (0x250C)
     uint _10280 = ((16777215u & _10174) >> 20u) & 15u;
-    uint _10316 = _10278 * 116u;
-    uint _10329 = asuint(asfloat(heap_srv_raw(p.records).Load<uint>(shifted(p.records, (min(_10316, 2147483584u) >> 2u) * 4 + 0)))); // R[r] +0 (0x2524)
     uint _10331 = 16777215u & c.instance_id; // instance +48 & 0xFFFFFF (0x2518)
     uint _10336 = (((_10331 >> 7u) & 131071u) << 4u) | _10280;
     // The owner match (0x2510-0x2574).
@@ -139,9 +137,10 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     {
         return 0u;
     }
-    uint _11554 = _10176;
-    uint _11555 = _10278;
-    uint _11558 = _10329;
+    // S1: an owner-rejected candidate needs no material record. The record
+    // is a read-only SRV throughout this body; reuse the exact same fields.
+    uint _10316 = _10278 * 116u;
+    uint _11558 = heap_srv_raw(p.records).Load<uint>(shifted(p.records, (min(_10316, 2147483584u) >> 2u) * 4 + 0)); // R[r] +0
     // Registers the body writes and the walk carries between candidates; nothing reads them after it.
     uint _11559 = 0u;
     uint _11560 = 0u;
@@ -156,12 +155,11 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
         uint _12612;
         uint _12613;
         uint _12614;
-        if (0.0f < asfloat(heap_srv_raw(_11569).Load<uint>(shifted(_11569, (min(((_11555 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))
+        float s1_alpha_threshold = asfloat(heap_srv_raw(_11569).Load<uint>(shifted(_11569, (min((_10316 + 84u), 2147483584u) >> 2u) * 4 + 0)));
+        if (0.0f < s1_alpha_threshold)
         {
-            uint _11674 = c.geometry; // triangle +48 >> 8, through instance +60: CandidateGeometryIndex
-            uint _11680 = p.records;
-            uint _11682 = (_11674 + _11554) * 116u;
-            uint _11689 = asuint(asfloat(heap_srv_raw(_11680).Load<uint>(shifted(_11680, (min(_11682, 2147483584u) >> 2u) * 4 + 0))));
+            uint _11682 = _10316;
+            uint _11689 = _11558;
             uint _12607;
             uint _12608;
             uint _12609;
@@ -361,7 +359,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 float _12286 = ((_12282 & 2147483647u) == 0u) ? asfloat(_12282) : min(_12271, _12279);
                 float4 _12294 = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(s0, float2(_12177, _12180), _12286);
                 float _12296 = _12294.w;
-                bool _12299 = _12296 >= asfloat(heap_srv_raw(_12109).Load<uint>(shifted(_12109, (min((_11682 + 84u), 2147483584u) >> 2u) * 4 + 0)));
+                bool _12299 = _12296 >= s1_alpha_threshold;
                 bool _12301 = 1u == (1u & (_11689 >> 18u));
                 uint _12602;
                 uint _12603;
