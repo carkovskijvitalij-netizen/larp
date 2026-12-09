@@ -1,0 +1,40 @@
+name: Local A6 Windows build
+on:
+  push:
+    branches: [local-a6]
+    paths: ['apply-local-a6.py', '.github/workflows/local-a6.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply previous core patches and guarded A6 edits
+        shell: bash
+        run: |
+          set -e
+          for p in LOCAL-A1.patch LOCAL-A3.patch LOCAL-A4.patch LOCAL-A5.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          python apply-local-a6.py
+          git diff --check
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test GPU library
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build A6 Zen 3
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a6-zen3
+          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
