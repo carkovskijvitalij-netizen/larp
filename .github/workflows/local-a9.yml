@@ -1,8 +1,8 @@
-name: Local A9 Windows build
+name: Local A9 Expanded Windows build
 on:
   push:
     branches: [local-a9]
-    paths: ['apply-local-a9-*.py', 'crates/larp-gpu/src/host/a9_ranges.rs', 'crates/larp-gpu/src/submitzones/a9_prof.rs', '.github/workflows/local-a9.yml']
+    paths: ['apply-local-a9-*.py', 'crates/larp-gpu/src/host/a9_ranges.rs', 'crates/larp-gpu/src/host/a9_scatter.rs', 'crates/larp-gpu/src/submitzones/a9_prof.rs', '.github/workflows/local-a9.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +26,7 @@ jobs:
           python apply-local-a7.py
           python apply-local-a8.py
           python apply-local-a9-core.py
+          python apply-local-a9-extended.py
           git diff --check
           git diff --stat
       - uses: dtolnay/rust-toolchain@stable
@@ -37,7 +38,7 @@ jobs:
         run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-local-a9-core-zen3
+          name: larp-local-a9-expanded-core-zen3
           path: target/x86_64-pc-windows-msvc/release/larp.exe
           if-no-files-found: error
           retention-days: 7
@@ -58,7 +59,7 @@ jobs:
         run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-local-a9-full-zen3
+          name: larp-local-a9-expanded-full-zen3
           path: target/x86_64-pc-windows-msvc/release/larp.exe
           if-no-files-found: error
           retention-days: 7
