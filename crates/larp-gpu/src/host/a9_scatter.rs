@@ -3,18 +3,8 @@
 //! are word-aligned and its uploads and destination have known bounds.
 use super::*;
 use std::sync::OnceLock;
-const SOURCE:&str=r#"
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer ranges : register(t1);
-RWByteAddressBuffer dst : register(u0);
-cbuffer C : register(b0) { uint count; };
-[numthreads(64,1,1)]
-void main(uint3 g:SV_GroupID,uint3 t:SV_GroupThreadID) {
-    if(g.x>=count) return;
-    uint4 r=ranges.Load4(g.x*16);
-    for(uint i=t.x;i<r.z;i+=64) dst.Store(r.y+i*4,src.Load(r.x+i*4));
-}
-"#;
+const SOURCE:&str=include_str!("a9_scatter.hlsl");
+const DXIL:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/a9_scatter.dxil"));
 const MIN:usize=128;
 const MAX:usize=8192;
 static WORK:OnceLock<Option<(ID3D12RootSignature,ID3D12PipelineState,ID3D12Fence)>>=OnceLock::new();
@@ -40,23 +30,35 @@ fn range(src:u64,dst:u64,len:u64,source_size:u64,dest_size:u64)->Option<[u32;4]>
 }
 fn create(host:&Host)->windows::core::Result<(ID3D12RootSignature,ID3D12PipelineState,ID3D12Fence)> {
     use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
-    let mut code:Option<ID3DBlob>=None;
-    let mut errors:Option<ID3DBlob>=None;
     unsafe {
-        D3DCompile(SOURCE.as_ptr().cast(),SOURCE.len(),windows::core::s!("a9 scatter"),None,None,
-            windows::core::s!("main"),windows::core::s!("cs_5_1"),0,0,&mut code,Some(&mut errors))?;
-        let code=code.ok_or_else(windows::core::Error::empty)?;
         let root=root_signature_from_params(&host.device,&[
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV,0),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV,1),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV,0),
             root_param_constants(0,1),
         ])?;
-        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
-            pRootSignature:std::mem::transmute_copy(&root),
-            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.GetBufferPointer().cast(),BytecodeLength:code.GetBufferSize()},
-            ..Default::default()
-        })?;
+        let make=|bytes:&[u8]| -> windows::core::Result<ID3D12PipelineState> {
+            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+                ..Default::default()
+            })
+        };
+        let compiled=if DXIL.is_empty() { None } else {
+            match make(DXIL) {
+                Ok(pso)=>{tracing::info!("A9 scatter: embedded DXC cs_6_0");Some(pso)},
+                Err(e)=>{tracing::warn!(error=%e,"A9 scatter: DXIL refused; try FXC");None}
+            }
+        };
+        let pso=if let Some(pso)=compiled {pso} else {
+            let mut code:Option<ID3DBlob>=None;
+            let mut errors:Option<ID3DBlob>=None;
+            D3DCompile(SOURCE.as_ptr().cast(),SOURCE.len(),windows::core::s!("a9 scatter"),None,None,
+                windows::core::s!("main"),windows::core::s!("cs_5_1"),0,0,&mut code,Some(&mut errors))?;
+            let code=code.ok_or_else(windows::core::Error::empty)?;
+            tracing::info!("A9 scatter: FXC fallback");
+            make(std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize()))?
+        };
         let fence:ID3D12Fence=host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)?;
         Ok((root,pso,fence))
     }
