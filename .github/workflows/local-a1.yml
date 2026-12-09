@@ -1,0 +1,33 @@
+name: Local A1 Windows build
+on:
+  push:
+    branches: [local-a1]
+    paths: ['LOCAL-A1.patch']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply Local A1 patch
+        shell: bash
+        run: |
+          git apply --check LOCAL-A1.patch
+          git apply LOCAL-A1.patch
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test GPU library
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build release binary
+        run: cargo build --locked --release -p larp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a1-windows
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
