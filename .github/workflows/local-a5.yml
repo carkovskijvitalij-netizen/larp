@@ -1,0 +1,59 @@
+name: Local A5 Windows build
+on:
+  push:
+    branches: [local-a5]
+    paths: ['LOCAL-A5.patch', 'LOCAL-A5-GFX.patch', '.github/workflows/local-a5.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply A1, A3, A4 and A5 core patches
+        shell: bash
+        run: |
+          set -e
+          for p in LOCAL-A1.patch LOCAL-A3.patch LOCAL-A4.patch LOCAL-A5.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test core GPU library
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build A5 core Zen 3
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a5-core-zen3
+          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Apply A5 GFX patch
+        shell: bash
+        run: |
+          set -e
+          git apply --check LOCAL-A5-GFX.patch
+          git apply LOCAL-A5-GFX.patch
+          git diff --stat
+      - name: Test shader translator
+        run: cargo test --locked -p larp-shader --lib
+      - name: Test GPU library with new translator
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build A5 GFX Zen 3
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a5-gfx-zen3
+          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
