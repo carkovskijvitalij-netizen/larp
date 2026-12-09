@@ -1,0 +1,71 @@
+name: Local A7 Windows build
+on:
+  push:
+    branches: [local-a7]
+    paths: ['apply-local-a6.py', 'apply-local-a7.py', 'shaders/local-a7/**', '.github/workflows/local-a7.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply A1 A3 A4 A5 Core A6 and A7 including A5 GFX
+        shell: bash
+        run: |
+          set -e
+          for p in LOCAL-A1.patch LOCAL-A3.patch LOCAL-A4.patch LOCAL-A5.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          python apply-local-a6.py
+          python apply-local-a7.py
+          git diff --check
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test shader translator
+        run: cargo test --locked -p larp-shader --lib
+      - name: Test GPU library
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build A7 Zen 3
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a7-experimental-zen3
+          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
+  scatter-prototype:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test aligned disjoint batch model
+        run: python shaders/local-a7/scatter_plan_test.py
+      - name: Compile standalone compute shader
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -Path $kit -Directory | ForEach-Object {
+            Join-Path $_.FullName 'x64\dxc.exe'
+          } | Where-Object { Test-Path $_ } | Sort-Object | Select-Object -Last 1
+          if (-not $dxc) { throw 'DXC not found' }
+          New-Item -ItemType Directory -Force scatter-output | Out-Null
+          & $dxc -nologo -T cs_6_6 -E main -HV 2021 -O3 shaders/local-a7/scatter_copy.hlsl -Fo scatter-output/scatter_copy.dxil -Fc scatter-output/scatter_copy.txt
+          if ($LASTEXITCODE -ne 0) { throw 'DXC failed' }
+          'Standalone prototype; NOT a replacement shader and NOT wired into the live renderer.' | Set-Content scatter-output/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a7-scatter-prototype-not-for-installation
+          path: scatter-output/
+          if-no-files-found: error
+          retention-days: 7
