@@ -3,6 +3,7 @@
 //! are word-aligned and its uploads and destination have known bounds.
 use super::*;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 const SOURCE:&str=include_str!("a9_scatter.hlsl");
 const DXIL:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/a9_scatter.dxil"));
 const MIN:usize=128;
