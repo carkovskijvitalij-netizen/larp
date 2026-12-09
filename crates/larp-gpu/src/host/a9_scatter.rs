@@ -23,7 +23,7 @@ static STATS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
 fn enabled()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
     *ON.get_or_init(|| {
-        let on=std::env::var("LARP_A9_SCATTER").ok().as_deref()!=Some("0");
+        let on=std::env::var("LARP_A9_SCATTER").ok().as_deref()==Some("1");
         tracing::info!(on,"local perf A9: live scatter copy");
         on
     })
@@ -54,7 +54,7 @@ fn create(host:&Host)->windows::core::Result<(ID3D12RootSignature,ID3D12Pipeline
         ])?;
         let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
             pRootSignature:std::mem::transmute_copy(&root),
-            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.GetBufferPointer(),BytecodeLength:code.GetBufferSize()},
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:code.GetBufferPointer().cast(),BytecodeLength:code.GetBufferSize()},
             ..Default::default()
         })?;
         let fence:ID3D12Fence=host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)?;
@@ -134,6 +134,8 @@ impl Host {
             let v=SEQUENCE.fetch_add(1,Ordering::Relaxed)+1;
             self.queues[crate::queues::GRAPHICS].Signal(fence,v)?;
             self.copy_queue.Wait(fence,v)?;
+            // Cover the scatter itself even if no ordinary copy follows.
+            COPIES_UNSIGNALLED.store(true,Ordering::Relaxed);
             Ok(())
         })()};
         if let Err(e)=sent{fail(format_args!("A9 scatter submission failed ({e})"));}
