@@ -1,0 +1,127 @@
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -786,7 +786,12 @@
+ const DIFF_CHUNK: usize = 32;
+ 
+ /// Where `a` and `b` first differ within their common length.
+-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++    #[cfg(target_arch = "x86_64")]
++    if a.len().min(b.len()) >= 64 && a4_avx2_enabled() {
++        // SAFETY: a4_avx2_enabled checks the CPU and OS support.
++        return unsafe { a4_difference::<false>(a, b) };
++    }
+     let len = a.len().min(b.len());
+     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+@@ -798,7 +803,12 @@
+ }
+ 
+ /// Where `a` and `b` last differ within their common length.
+-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++    #[cfg(target_arch = "x86_64")]
++    if a.len().min(b.len()) >= 64 && a4_avx2_enabled() {
++        // SAFETY: a4_avx2_enabled checks the CPU and OS support.
++        return unsafe { a4_difference::<true>(a, b) };
++    }
+     let len = a.len().min(b.len());
+     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+@@ -813,7 +823,95 @@
+         .map(|i| chunk * DIFF_CHUNK + i)
+ }
+ 
+-/// The unit shader writes are looked for and put back in.
++/// Runtime dispatch on the portable build, constant CPU support on Zen 3.
++#[cfg(target_arch = "x86_64")]
++fn a4_avx2_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        let enabled = std::is_x86_feature_detected!("avx2")
++            && std::env::var("LARP_A4_AVX2").ok().as_deref() != Some("0");
++        tracing::info!(enabled, "local perf A4: AVX2 byte comparison");
++        enabled
++    })
++}
++
++/// Find the first or last unequal byte, not just its vector-sized chunk.
++/// All loads lie in the common prefix; unaligned addresses are supported.
++/// No stores, padding reads, approximate comparisons or changed merge rules.
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn a4_difference<const REVERSE: bool>(a: &[u8], b: &[u8]) -> Option<usize> {
++    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
++    let len = a.len().min(b.len());
++    let whole = len / 32 * 32;
++    let tail = || {
++        let mut iter = a[whole..len].iter().zip(&b[whole..len]);
++        if REVERSE {
++            iter.rposition(|(x, y)| x != y).map(|i| whole + i)
++        } else {
++            iter.position(|(x, y)| x != y).map(|i| whole + i)
++        }
++    };
++    if REVERSE {
++        if let Some(i) = tail() {
++            return Some(i);
++        }
++    }
++    for k in 0..whole / 32 {
++        let at = if REVERSE { whole - 32 - k * 32 } else { k * 32 };
++        // SAFETY: at + 32 <= whole <= both lengths, and unaligned loads
++        // are expressly supported. The caller established AVX2 support.
++        let different = unsafe {
++            let x = _mm256_loadu_si256(a.as_ptr().add(at).cast::<__m256i>());
++            let y = _mm256_loadu_si256(b.as_ptr().add(at).cast::<__m256i>());
++            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
++        };
++        if different != 0 {
++            let byte = if REVERSE { 31 - different.leading_zeros() } else { different.trailing_zeros() };
++            return Some(at + byte as usize);
++        }
++    }
++    if REVERSE { None } else { tail() }
++}
++
++#[cfg(all(test, target_arch = "x86_64"))]
++#[test]
++fn a4_avx2_difference_matches_bytewise_reference() {
++    if !std::is_x86_feature_detected!("avx2") {
++        return;
++    }
++    let mut seed = 1123u64;
++    for len in 0..=257usize {
++        let a = vec![0xA5u8; len + 7];
++        let mut b = vec![0xA5u8; len + 11];
++        // Equal, single differences at every boundary, and several differing
++        // bytes at arbitrary positions. The slices are deliberately unaligned.
++        for trial in 0..=len {
++            b.fill(0xA5);
++            if trial < len {
++                b[3 + trial] ^= 0x80;
++            }
++            if trial % 5 == 0 && len > 0 {
++                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
++                b[3 + (seed as usize % len)] ^= 0x01;
++            }
++            for trim in [0, 1, 7] {
++                let aa = &a[1..1 + len];
++                let bb = &b[3..3 + len.saturating_sub(trim)];
++                let first = aa.iter().zip(bb).position(|(x, y)| x != y);
++                // Zip's reverse iterator on unequal lengths is defined by
++                // the common prefix; use explicit truncation in the oracle.
++                let n = aa.len().min(bb.len());
++                let last = aa[..n].iter().zip(&bb[..n]).rposition(|(x, y)| x != y);
++                // SAFETY: checked the CPU and OS at the start of the test.
++                assert_eq!(unsafe { a4_difference::<false>(aa, bb) }, first);
++                assert_eq!(unsafe { a4_difference::<true>(aa, bb) }, last);
++            }
++        }
++    }
++}
++
++/// The unit shader writes are looked for and put back in.
+ const PIECE: usize = 64 << 10;
+ 
+ // The snapshots of a submission's shader-written ranges, and the compare
