@@ -1,0 +1,86 @@
+name: Local A10 three experimental engines
+on:
+  push:
+    branches: [local-a10]
+    paths: ['apply-local-a10-*.py', '.github/workflows/local-a10.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [s,e,b]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply tested A9 FULL baseline and isolated A10 project
+        shell: bash
+        run: |
+          set -e
+          for p in LOCAL-A1.patch LOCAL-A3.patch LOCAL-A4.patch LOCAL-A5.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          python apply-local-a6.py
+          python apply-local-a7.py
+          python apply-local-a8.py
+          python apply-local-a9-core.py
+          python apply-local-a9-extended.py
+          python apply-local-a9-vendor.py
+          python apply-local-a9-shader.py
+          python apply-local-a10-${{ matrix.project }}.py
+          if [ "${{ matrix.project }}" = s ]; then
+            python apply-local-a8-vbuffer.py
+            python apply-local-a10-vbuffer.py
+          fi
+          git diff --check
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Locate Windows SDK DXC
+        shell: pwsh
+        run: |
+          $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -Path $kit -Directory | ForEach-Object {
+            Join-Path $_.FullName 'x64\dxc.exe'
+          } | Where-Object { Test-Path $_ } | Sort-Object | Select-Object -Last 1
+          if (-not $dxc) { throw 'Windows SDK DXC not found' }
+          "LARP_A9_DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Test shader translator
+        run: cargo test --locked -p larp-shader --lib
+      - name: Test GPU library
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Test decoded asset store
+        if: matrix.project == 'b'
+        run: cargo test --locked -p larp-hle --lib dstorage
+      - name: Build isolated Zen 3 executable
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+          LARP_COMMIT: "${{ github.sha }}-a10-${{ matrix.project }}"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - name: Package small overlay, not a duplicate installation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = '${{ matrix.project }}'
+          New-Item -ItemType Directory -Force "a10-output/bin" | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/larp.exe' "a10-output/bin/larp.exe"
+          if ($project -eq 's') {
+            $hash = '6d7fe7745ab9c6d8.compute.dxil'
+            New-Item -ItemType Directory -Force 'a10-output/bin/shader-replace/heap-2097152' | Out-Null
+            Copy-Item "target/shader-replace/$hash" "a10-output/bin/shader-replace/$hash"
+            Copy-Item "target/shader-replace/heap-2097152/$hash" "a10-output/bin/shader-replace/heap-2097152/$hash"
+          }
+          @("Project: A10-$project","Base: A9 vendor full 56978ca5668f","Commit: $env:GITHUB_SHA","Overlay only: retain all original DLLs and shader sidecars. Back up previous exe and replacement DXIL before switching.","No game data, caches or saves included.","Scatter stays opt-in until hardware test.") | Set-Content "a10-output/BUILD-A10.txt"
+          Get-ChildItem a10-output -Recurse -File | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String | Write-Host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-local-a10-${{ matrix.project }}-zen3-overlay
+          path: a10-output/
+          if-no-files-found: error
+          retention-days: 7
