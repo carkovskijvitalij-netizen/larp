@@ -36,13 +36,44 @@ jobs:
           path: target/x86_64-pc-windows-msvc/release/larp.exe
           if-no-files-found: error
           retention-days: 7
-      - name: Apply A5 GFX patch
+      - name: Apply A5 GFX exact source edits
         shell: bash
         run: |
           set -e
-          git apply --check LOCAL-A5-GFX.patch
-          git apply LOCAL-A5-GFX.patch
-          git diff --stat
+          python - <<'PY'
+          from pathlib import Path
+
+          def edit(path, changes):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8")
+              for old, new in changes:
+                  n = s.count(old)
+                  if n != 1:
+                      raise SystemExit(f"{path}: expected exactly one source anchor, got {n}: {old!r}")
+                  s = s.replace(old, new, 1)
+              p.write_text(s, encoding="utf-8", newline="\n")
+              print("Verified source edits:", path)
+
+          edit("crates/larp-shader/src/emit/bitcode/opt.rs", [
+              ("    pub(crate) fn optimise(&mut self, passes: u32) {\n",
+               "    pub(crate) fn optimise(&mut self, passes: u32) {\n"
+               "        self.optimise_rounds(passes, 4);\n"
+               "    }\n\n"
+               "    pub(crate) fn optimise_rounds(&mut self, passes: u32, rounds: usize) {\n"),
+              ("            for _ in 0..4 {\n                let mut changed = self.merge(passes);",
+               "            for _ in 0..rounds {\n                let mut changed = self.merge(passes);"),
+          ])
+          edit("crates/larp-shader/src/emit/shader.rs", [
+              ("            self.m.optimise(passes);",
+               "            if self.pixel || self.mesh.is_some() {\n"
+               "                self.m.optimise_rounds(passes, 8);\n"
+               "            } else {\n"
+               "                self.m.optimise(passes);\n"
+               "            }"),
+          ])
+          PY
+          git diff --check -- crates/larp-shader
+          git diff -- crates/larp-shader
       - name: Test shader translator
         run: cargo test --locked -p larp-shader --lib
       - name: Test GPU library with new translator
