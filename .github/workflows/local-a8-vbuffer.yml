@@ -1,0 +1,83 @@
+name: Local A8 V-buffer GPU trial
+on:
+  push:
+    branches: [local-a8]
+    paths: ['apply-local-a8-vbuffer.py', '.github/workflows/local-a8-vbuffer.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shaders:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply exact V-buffer source edits
+        run: python apply-local-a8-vbuffer.py
+      - name: Compile both revisions with the same Windows SDK DXC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -Path $kit -Directory | ForEach-Object {
+            Join-Path $_.FullName 'x64\dxc.exe'
+          } | Where-Object { Test-Path $_ } | Sort-Object | Select-Object -Last 1
+          if (-not $dxc) { throw 'DXC not found in Windows SDK' }
+          $base = 'f2d29fea48a920b608c2e750d25ebfe06e0288c2'
+          git worktree add --detach baseline $base
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline checkout failed' }
+          $names = @('6d7fe7745ab9c6d8')
+          $out = Join-Path $PWD 'a8-vbuffer-output'
+          New-Item -ItemType Directory -Force "$out\shader-replace\heap-2097152", "$out\comparison", 'compiled-baseline', 'compiled-candidate' | Out-Null
+          $report = @()
+          foreach ($hash in $names) {
+            $name = "$hash.compute"
+            foreach ($heap in @(1000000,2097152)) {
+              $variant = "$name-$heap"
+              foreach ($kind in @('baseline','candidate')) {
+                $dir = if ($kind -eq 'baseline') { 'baseline/shaders/replace' } else { 'shaders/replace' }
+                $inputFile = "$dir/$name.hlsl"
+                $binary = "compiled-$kind/$variant.dxil"
+                $assembly = "$out/comparison/$variant.$kind.txt"
+                & $dxc -nologo -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug "-DLARP_VIEW_HEAP_SIZE=${heap}u" $inputFile -Fo $binary -Fc $assembly
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $binary)) { throw "DXC failed: $variant $kind" }
+              }
+              $old = "compiled-baseline/$variant.dxil"
+              $new = "compiled-candidate/$variant.dxil"
+              $oldHash = (Get-FileHash $old -Algorithm SHA256).Hash
+              $newHash = (Get-FileHash $new -Algorithm SHA256).Hash
+              $changed = $oldHash -ne $newHash
+              $a = Get-Content "$out/comparison/$variant.baseline.txt" -Raw
+              $b = Get-Content "$out/comparison/$variant.candidate.txt" -Raw
+              # Static IR call sites, not dynamic GPU instructions or timings.
+              $report += [pscustomobject]@{
+                shader=$name; heap=$heap; changed=$changed
+                baseline_bytes=(Get-Item $old).Length
+                candidate_bytes=(Get-Item $new).Length
+                baseline_buffer_load_sites=([regex]::Matches($a,'call[^\r\n]*@dx\.op\.(?:rawBufferLoad|bufferLoad)\.')).Count
+                candidate_buffer_load_sites=([regex]::Matches($b,'call[^\r\n]*@dx\.op\.(?:rawBufferLoad|bufferLoad)\.')).Count
+                baseline_sha256=$oldHash; candidate_sha256=$newHash
+              }
+              $folder = if ($heap -eq 1000000) { "$out/shader-replace" } else { "$out/shader-replace/heap-2097152" }
+              # Ship both layouts together, even if one variant was unchanged.
+              Copy-Item $new "$folder/$name.dxil"
+            }
+          }
+          $report | Export-Csv "$out/comparison/report.csv" -NoTypeInformation
+          $report | Format-Table -AutoSize | Out-String | Write-Host
+          @("DXC: $dxc", "Compiler SHA256: $((Get-FileHash $dxc).Hash)", "Baseline: $base", "Candidate: $env:GITHUB_SHA", "Static IR counts are not runtime speed.", "Overlay only: keep all existing .views/.interface and other DXIL files.") | Set-Content "$out/comparison/build-info.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-a8-vbuffer-overlay
+          path: a8-vbuffer-output/shader-replace/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-a8-vbuffer-comparison
+          path: a8-vbuffer-output/comparison/
+          if-no-files-found: error
+          retention-days: 7
