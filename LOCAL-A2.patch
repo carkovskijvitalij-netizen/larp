@@ -1,0 +1,451 @@
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -59,7 +59,9 @@
+     /// Created by the title during its world's load (after the menu's hold,
+     /// before the render phases): made and kept, since the world draws it
+     /// within seconds ([`created`]).
+-    world: AtomicBool,
++    world: AtomicBool,
++    // Bounded A2 admission of a warmed graphics PSO at a later title creation.
++    a2_prefetch: AtomicBool,
+     /// Draws and dispatches dropped while it was being made: how many, the
+     /// first and the last frame ([`note_dropped`]).
+     #[cfg(feature = "diagnostics")]
+@@ -101,7 +103,8 @@
+             key,
+             asked: AtomicU64::new(u64::MAX),
+             warmed: AtomicBool::new(false),
+-            world: AtomicBool::new(false),
++            world: AtomicBool::new(false),
++            a2_prefetch: AtomicBool::new(false),
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_once: AtomicBool::new(false),
+@@ -122,7 +125,8 @@
+             key: quad_key(&base.key),
+             asked: AtomicU64::new(u64::MAX),
+             warmed: AtomicBool::new(false),
+-            world: AtomicBool::new(false),
++            world: AtomicBool::new(false),
++            a2_prefetch: AtomicBool::new(false),
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_once: AtomicBool::new(false),
+@@ -146,10 +150,11 @@
+         if self.made.get().is_some() {
+             return;
+         }
+-        if let Some(why) = left_out(&self.shaders) {
++        let _a2_timer = A2MakeTimer::new(self);
++        if let Some(why) = left_out(&self.shaders) {
+             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+             let _ = self.made.set(None);
+-            let (lock, done) = &DONE;
++            let (lock, done) = completion(self);
+             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+             done.notify_all();
+             return;
+@@ -191,7 +196,8 @@
+         // commit guard as the drawn ones and the quad mask variants.
+         let world = !compute
+             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
++        let a2 = self.a2_prefetch.load(Ordering::Relaxed) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
++        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world || a2;
+         let warming = self.needs_blob_only(keep_resident);
+         // A pipeline made only for its blob, whose blob the warm manifest
+         // names and is on disk, is passed over without being described
+@@ -243,7 +249,7 @@
+             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+         }
+         let Some(made) = warmed else {
+-            let (lock, done) = &DONE;
++            let (lock, done) = completion(self);
+             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+             done.notify_all();
+             return;
+@@ -252,7 +258,10 @@
+             if world && made.is_some() {
+                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+             }
+-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
++            if a2 && made.is_some() {
++                A2_PREFETCH_KEPT.fetch_add(1, Ordering::Relaxed);
++            }
++            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                 refresh_drawn_commit_guard();
+@@ -263,7 +272,7 @@
+             drop(made);
+         }
+         {
+-            let (lock, done) = &DONE;
++            let (lock, done) = completion(self);
+             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+             done.notify_all();
+         }
+@@ -610,8 +619,46 @@
+ static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
+ static RELEASED: AtomicU64 = AtomicU64::new(0);
+ 
+-/// Signalled whenever a worker has made a pipeline.
+-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
++/// Shard completion notifications by the stable address of each live Pending.
++/// Keep the same mutex/condition predicate protocol.
++const A2_COMPLETION_SHARDS: usize = 64;
++static DONE: [(Mutex<()>, Condvar); A2_COMPLETION_SHARDS] =
++    [const { (Mutex::new(()), Condvar::new()) }; A2_COMPLETION_SHARDS];
++
++fn completion(p: &Pending) -> &'static (Mutex<()>, Condvar) {
++    static SHARDED: OnceLock<bool> = OnceLock::new();
++    let sharded = *SHARDED.get_or_init(|| std::env::var("LARP_A2_SHARDED_PSO").ok().as_deref() != Some("0"));
++    let at = if sharded { (p as *const Pending as usize >> 4) % A2_COMPLETION_SHARDS } else { 0 };
++    &DONE[at]
++}
++
++/// Distinguish slow pipeline creation from time a requesting thread waits.
++struct A2MakeTimer<'a> {
++    pending: &'a Pending,
++    started: Option<Instant>,
++}
++
++impl<'a> A2MakeTimer<'a> {
++    fn new(pending: &'a Pending) -> Self {
++        Self { pending, started: (!holding_input()).then(Instant::now) }
++    }
++}
++
++impl Drop for A2MakeTimer<'_> {
++    fn drop(&mut self) {
++        if let Some(started) = self.started {
++            let elapsed = started.elapsed();
++            if elapsed >= LONG_WAIT {
++                tracing::info!(
++                    pso = %self.pending.key(),
++                    wall_ms = elapsed.as_millis() as u64,
++                    ready = self.pending.made.get().is_some(),
++                    "local perf A2: pipeline make wall time in play"
++                );
++            }
++        }
++    }
++}
+ 
+ /// Waiting allowed per title frame, over all threads.
+ const WAIT_BUDGET: Duration = Duration::from_millis(500);
+@@ -886,7 +933,7 @@
+         // its maker under the same lock): it runs below normal, this thread
+         // does not, so it is raised for as long as it makes it.
+         boost_maker(p);
+-        let (lock, done) = &DONE;
++        let (lock, done) = completion(p);
+         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+         let mut said = Duration::from_secs(60);
+         while p.made.get().is_none() {
+@@ -1255,7 +1302,7 @@
+ /// ([`boost_on_pop`]).
+ fn until_made(p: &Pending, left: Duration) {
+     let started = Instant::now();
+-    let (lock, done) = &DONE;
++    let (lock, done) = completion(p);
+     loop {
+         boost_maker(p);
+         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+@@ -1292,7 +1339,8 @@
+     // One made and released already has its blob: its first draw makes it,
+     // unless the title created it during its world's load: a blob on disk
+     // is not a live pipeline, so that one is made and kept now.
+-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
++    let a2 = p.a2_prefetch.load(Ordering::Relaxed) && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
++    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed) || a2) {
+         return;
+     }
+     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+@@ -1331,8 +1379,9 @@
+     {
+         p.world.store(true, Ordering::Relaxed);
+     }
+-    queue(&p);
+-    // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
++    a2_prefetch_warmed(&p);
++    queue(&p);
++    // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
+     // set, the world's load) has its quad mask variant queued with it, so
+     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
+     // under the commit guard). Without it, on a start with no list of
+@@ -1356,7 +1405,63 @@
+     p
+ }
+ 
+-/// Pipelines made and kept because the title created them during its
++// Unlike retaining all speculative PSOs, admit only a small number of disk-
++ // warmed graphics PSOs re-created by the title after the initial hold.
++const A2_PREFETCH_LIMIT: u64 = 64;
++static A2_PREFETCH_ADMITTED: AtomicU64 = AtomicU64::new(0);
++static A2_PREFETCH_KEPT: AtomicU64 = AtomicU64::new(0);
++
++fn a2_memory_allows(available: Option<u64>, commit_headroom: Option<u64>) -> bool {
++    available.is_some_and(|n| n >= 2 << 30)
++        && commit_headroom.is_some_and(|n| n >= 6 << 30)
++}
++
++fn a2_prefetch_warmed(p: &Pending) {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    if !*ENABLED.get_or_init(|| std::env::var("LARP_A2_PREFETCH").ok().as_deref() != Some("0"))
++        || holding_input()
++        || !LISTED_QUEUED.load(Ordering::Relaxed)
++        || p.computes()
++        || p.base.is_some()
++        || p.world.load(Ordering::Relaxed)
++        || p.a2_prefetch.load(Ordering::Relaxed)
++        || !p.warmed.load(Ordering::Relaxed)
++        || p.made.get().is_some()
++        || p.asked.load(Ordering::Relaxed) != u64::MAX
++        || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
++        || A2_PREFETCH_ADMITTED.load(Ordering::Relaxed) >= A2_PREFETCH_LIMIT
++    {
++        return;
++    }
++    if !a2_memory_allows(crate::host::available_physical_ram(), SystemCommit::sample().map(|c| c.headroom())) {
++        return;
++    }
++    if let Ok(previous) = A2_PREFETCH_ADMITTED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
++        (n < A2_PREFETCH_LIMIT).then_some(n + 1)
++    }) {
++        if p.a2_prefetch.swap(true, Ordering::Relaxed) {
++            A2_PREFETCH_ADMITTED.fetch_sub(1, Ordering::Relaxed);
++            return;
++        }
++        tracing::debug!(pso = %p.key(), admitted = previous + 1, "local perf A2: speculative warmed PSO admitted");
++        if previous == 0 || (previous + 1).is_multiple_of(16) {
++            tracing::info!(admitted = previous + 1, kept = A2_PREFETCH_KEPT.load(Ordering::Relaxed),
++                "local perf A2: bounded PSO prefetch");
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn a2_prefetch_requires_both_memory_guards() {
++    assert!(!a2_memory_allows(None, Some(8 << 30)));
++    assert!(!a2_memory_allows(Some(2 << 30), None));
++    assert!(!a2_memory_allows(Some((2 << 30) - 1), Some(8 << 30)));
++    assert!(!a2_memory_allows(Some(3 << 30), Some((6 << 30) - 1)));
++    assert!(a2_memory_allows(Some(2 << 30), Some(6 << 30)));
++}
++
++/// Pipelines made and kept because the title created them during its
+ /// world's load ([`Pending::world`]).
+ static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+ 
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -777,13 +777,15 @@
+     /// selects.
+     words: Vec<u32>,
+     starts: Vec<Placed>,
+-    selected: Vec<u32>,
+-}
+-
+-impl Scratch {
++    selected: Vec<u32>,
++    viewed: Vec<(u32, ResourceType)>,
++    kinds: Vec<Option<ResourceType>>,
++}
++
++impl Scratch {
+     fn clear(&mut self) {
+         use crate::host::Reuse;
+-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
++        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+         values.reuse();
+         made.reuse();
+         addresses.reuse();
+@@ -791,7 +793,9 @@
+         rtvs.reuse();
+         words.reuse();
+         starts.reuse();
+-        selected.reuse();
++        selected.reuse();
++        viewed.reuse();
++        kinds.reuse();
+     }
+ }
+ 
+@@ -5273,14 +5277,21 @@
+         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+         let mut words = std::mem::take(&mut self.scratch.words);
+         let mut starts = std::mem::take(&mut self.scratch.starts);
+-        let mut selected = std::mem::take(&mut self.scratch.selected);
++        let mut selected = std::mem::take(&mut self.scratch.selected);
++        let mut viewed = std::mem::take(&mut self.scratch.viewed);
++        let mut kinds = std::mem::take(&mut self.scratch.kinds);
+         words.clear();
+         starts.clear();
+-        let lists = (&mut words, &mut starts, &mut selected);
++        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
+         let handle = self.stage_lists(list, t, plan, compute, made, lists);
+         self.scratch.words = words;
+         self.scratch.starts = starts;
+-        self.scratch.selected = selected;
++        self.scratch.selected = selected;
++        use crate::host::Reuse;
++        viewed.reuse();
++        kinds.reuse();
++        self.scratch.viewed = viewed;
++        self.scratch.kinds = kinds;
+         #[cfg(feature = "diagnostics")]
+         if handle.is_none() {
+             drawstat::add(drawstat::LIST_DROPPED, 1);
+@@ -5311,7 +5322,7 @@
+         plan: &crate::pipeline::host::Plan,
+         compute: bool,
+         made: &mut Vec<(u8, u32)>,
+-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
++        (words, starts, selected, viewed, kinds): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>, &mut Vec<(u32, ResourceType)>, &mut Vec<Option<ResourceType>>),
+     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+         #[cfg(feature = "diagnostics")]
+         use crate::descriptor::host::drawstat;
+@@ -5426,15 +5437,15 @@
+             // The entries named by their bytes' place that the stage reads
+             // and whose word its program takes as a slot alone
+             // (`slot_views`): each with the class the layout names it as.
+-            let viewed: Vec<(u32, ResourceType)> = built
++            viewed.clear();
++            viewed.extend(built
+                 .bytes
+                 .iter()
+                 .filter(|&&k| {
+                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                 })
+-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+-                .collect();
++                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
+             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+             } else {
+@@ -5454,14 +5465,12 @@
+                 // entry as. A place the layout does not name has no twin:
+                 // the title wrote no record there, and it reads the null
+                 // slot as in the table's list.
+-                let kinds: Vec<Option<ResourceType>> = twins
+-                    .iter()
+-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
+-                    .collect();
++                kinds.clear();
++                kinds.extend(twins.iter().map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))));
+                 if !twins.is_empty() {
+                     crate::halves::add(crate::halves::N::Fresh, 1);
+                 }
+-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
++                for ((k, view, twin), kind) in twins.iter().zip(kinds.iter().copied()) {
+                     let Some(kind) = kind else {
+                         continue;
+                     };
+@@ -5473,7 +5482,7 @@
+                 if table_plan.every_slot {
+                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
+                 }
+-                for (k, kind) in viewed {
++                for (k, kind) in viewed.iter().copied() {
+                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                     if let Some(w) = words.get_mut(start + k as usize) {
+                         *w = word;
+--- a/crates/larp-gpu/src/host/copy_stream.rs
++++ b/crates/larp-gpu/src/host/copy_stream.rs
+@@ -25,16 +25,47 @@
+     n != 0
+ }
+ 
+-pub(super) fn prepare(
++/// Fast proof for interleaved destinations, in the original order for
++/// each destination. No planner scratch or interval sort is needed.
++fn disjoint_ordered(n: usize, info: &impl Fn(usize) -> Info) -> bool {
++    let mut ends = [(0usize, 0u64); 8];
++    let mut used = 0;
++    for i in 0..n {
++        let (dst, _, at, _, len, _) = info(i);
++        let Some(end) = at.checked_add(len) else { return false };
++        if len == 0 || end == u64::MAX {
++            return false;
++        }
++        if let Some((_, last)) = ends[..used].iter_mut().find(|(id, _)| *id == dst) {
++            if at < *last {
++                return false;
++            }
++            *last = end;
++        } else {
++            if used == ends.len() {
++                return false;
++            }
++            ends[used] = (dst, end);
++            used += 1;
++        }
++    }
++    n != 0
++}
++
++pub(super) fn prepare(
+     n: usize,
+     info: impl Fn(usize) -> Info,
+     fallback: impl FnOnce() -> Vec<Vec<usize>>,
+ ) -> Runs {
+     if linear(n, &info) {
+         Runs::Direct(n)
+-    } else {
+-        Runs::Indexed(fallback())
+-    }
++    } else if n >= 16 && disjoint_ordered(n, &info) {
++        // Same indexed run as the existing ordered_copies proof in the planner.
++        // emit retains the original batching, ordering and accounting rules.
++        Runs::Indexed(vec![(0..n).collect()])
++    } else {
++        Runs::Indexed(fallback())
++    }
+ }
+ 
+ impl Runs {
+@@ -174,8 +205,22 @@
+         }
+     }
+ 
+-    #[test]
+-    fn direct_emission_preserves_order_and_source_gaps() {
++    #[test]
++    fn a2_interleaved_disjoint_matches_existing_planner() {
++        let mut v: Vec<Info> = (0..128u64).map(|i| ((i % 4) as usize, (i % 7) as usize, (i / 4) * 8, i * 8, 8, 0)).collect();
++        assert!(!linear(v.len(), &|i| v[i]));
++        assert!(disjoint_ordered(v.len(), &|i| v[i]));
++        for batch in [false, true] {
++            assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
++        }
++        v[8].2 = v[4].2;
++        assert!(!disjoint_ordered(v.len(), &|i| v[i]));
++        v[8].2 = u64::MAX;
++        assert!(!disjoint_ordered(v.len(), &|i| v[i]));
++    }
++
++    #[test]
++    fn direct_emission_preserves_order_and_source_gaps() {
+         let mut v = Vec::new();
+         for i in 0..512u64 {
+             v.push((
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -386,7 +386,13 @@
+             self.drawn_whole = end;
+         }
+         pending.retain(|key| !self.drawn.contains(key));
+-        let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
++        // Avoid allocating one temporary String per historical PSO key.
++        let mut batch = String::new();
++        batch.reserve(pending.iter().map(|key| key.len() + 1).sum());
++        for key in pending.iter() {
++            batch.push_str(key);
++            batch.push('\n');
++        }
+         file.write_all(batch.as_bytes())?;
+         self.drawn_whole += batch.len() as u64;
+         Ok(())
