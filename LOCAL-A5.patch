@@ -1,0 +1,343 @@
+--- a/crates/larp-gpu/src/host/copy_stream.rs
++++ b/crates/larp-gpu/src/host/copy_stream.rs
+@@ -64,16 +64,41 @@
+     batch: bool,
+     copy: impl FnMut(usize, u64),
+ ) {
+-    if batch && run.len() > 2 {
+-        run.sort_unstable_by_key(|&i| {
+-            let c = info(i);
+-            (c.0, c.1, c.2)
+-        });
+-    }
++    if batch && run.len() > 2 {
++        // Already ordered runs need no sorting; preserve the established
++        // order for all other cases.
++        let key = |&i: &usize| {
++            let c = info(i);
++            (c.0, c.1, c.2)
++        };
++        if !run.is_sorted_by_key(key) {
++            run.sort_unstable_by_key(key);
++        }
++    } else if batch && run.len() == 2 {
++        let a = info(run[0]);
++        let b = info(run[1]);
++        // Only reverse an exactly adjacent pair in the same destination,
++        // immutable upload source and accounting class. The caller's runs
++        // already exclude overlapping writes. No new barrier is omitted.
++        if a5_reverse_pair(a, b) {
++            run.swap(0, 1);
++        }
++    }
+     send(run.iter().copied(), info, batch, copy);
+ }
+ 
+-// Fold adjacent source and destination spans only within the same barrier
++fn a5_reverse_pair(a: Info, b: Info) -> bool {
++    (a.0, a.1, a.5) == (b.0, b.1, b.5)
++        && a.0 != a.1
++        && a.4 != 0 && b.4 != 0
++        && b.2.checked_add(b.4) == Some(a.2)
++        && b.3.checked_add(b.4) == Some(a.3)
++        && a.2.checked_add(a.4).is_some()
++        && a.3.checked_add(a.4).is_some()
++        && a.4.checked_add(b.4).is_some()
++}
++
++// Fold adjacent source and destination spans only within the same barrier
+ // interval and accounting class. Never read the next descriptor twice.
+ fn send(
+     indices: impl Iterator<Item = usize>,
+@@ -151,8 +176,23 @@
+         assert_eq!(prepare(0, |_| unreachable!(), Vec::new).len(), 0);
+     }
+ 
+-    #[test]
+-    fn direct_and_indexed_emission_agree() {
++    #[test]
++    fn a5_reverse_pair_only_folds_identical_contiguous_uploads() {
++        let a = (1, 2, 16, 32, 8, 0);
++        let b = (1, 2, 8, 24, 8, 0);
++        let v = [a, b];
++        assert!(a5_reverse_pair(a, b));
++        assert_eq!(sequence(&v, true, true), [vec![(1, 16)]]);
++        assert_eq!(sequence(&v, true, false), [vec![(0, 8), (1, 8)]]);
++        assert!(!a5_reverse_pair(a, (1, 3, 8, 24, 8, 0)));
++        assert!(!a5_reverse_pair(a, (1, 2, 8, 23, 8, 0)));
++        assert!(!a5_reverse_pair(a, (1, 2, 9, 24, 8, 0)));
++        assert!(!a5_reverse_pair(a, (1, 2, 8, 24, 8, 1)));
++        assert!(!a5_reverse_pair((1, 1, 16, 32, 8, 0), (1, 1, 8, 24, 8, 0)));
++    }
++
++    #[test]
++    fn direct_and_indexed_emission_agree() {
+         let mut seed = 391u64;
+         for trial in 0..1200 {
+             let mut v = vec![];
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -11048,8 +11048,10 @@
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::Submissions, 1);
+         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+-        // Where each run's lists start in `lists`.
+-        let mut firsts = Vec::with_capacity(runs.len());
++        // Only diagnostic per-list timing reads these offsets. Do not
++        // allocate and fill an unused vector on every release submission.
++        #[cfg(feature = "diagnostics")]
++        let mut firsts = Vec::with_capacity(runs.len());
+         // Reuse the submitting thread's `Batch` capacity across submissions.
+         thread_local! {
+             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
+@@ -11143,8 +11145,8 @@
+         let mut noted = PreludeNotes::default();
+         // Where groups of `lists` end ([`Host::send_groups`]), and per run
+         // the group its list is in.
+-        let mut ends: Vec<usize> = Vec::new();
+-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
++        let mut ends: Vec<usize> = Vec::new();
++        let mut groups_of: Vec<usize> = if late { Vec::with_capacity(runs.len()) } else { Vec::new() };
+         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+         for (i, list) in runs.iter().enumerate() {
+             crate::submitzones::to(crate::submitzones::Place::Steps);
+@@ -11175,7 +11177,8 @@
+             }
+             let had_deferred = list.run_deferred(&mut batch);
+             crate::submitzones::to(crate::submitzones::Place::Preludes);
+-            firsts.push(lists.len());
++            #[cfg(feature = "diagnostics")]
++            firsts.push(lists.len());
+             let repeat = list.repeat();
+             if repeat.again
+                 && repeat.syncs
+@@ -11219,7 +11222,9 @@
+             // A list that ends at a bottom-of-pipe value write a queue may
+             // wait for ends a group: the fence is signalled behind it, and
+             // the write counts from there, not from the end of the flight.
+-            groups_of.push(ends.len());
++            if late {
++                groups_of.push(ends.len());
++            }
+             if late && list.ends_at_write() {
+                 ends.push(lists.len());
+             }
+@@ -11555,7 +11560,8 @@
+             }
+             let _ = (i, started);
+         }
+-        let _ = &firsts;
++        #[cfg(feature = "diagnostics")]
++        let _ = &firsts;
+         crate::cardzones::layers_unread();
+         FINISHED.store(this_submission, Ordering::SeqCst);
+         let gpu = prepared.elapsed();
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -236,7 +236,7 @@
+ pub(crate) fn may_grow(bytes: u64) -> bool {
+     let (Some(f), at_look) = look() else { return true };
+     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+-    f.used + grown + bytes <= f.target()
++    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
+ }
+ 
+ /// Whether a copy of title memory of `bytes` may be made in the card's
+@@ -246,15 +246,35 @@
+ /// With no figures, it may. What was allowed since the frame's look is
+ /// counted with the use: a load makes many copies between two looks.
+ pub(crate) fn may_place(bytes: u64) -> bool {
+-    let Some(f) = figures() else { return true };
+-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+-    if may {
+-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+-    }
+-    may
++    // Refresh the sample first, then reserve under the same lock as the
++    // sample's reset. Concurrent recording threads cannot both spend the
++    // same last bytes of the optional VRAM placement budget.
++    let _ = figures();
++    let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let Some(f) = l.figures else { return true };
++    let placed = PLACED_SINCE.load(Relaxed);
++    if !a5_placement_fits(f.used, placed, bytes, f.budget) {
++        return false;
++    }
++    PLACED_SINCE.store(placed.saturating_add(bytes), Relaxed);
++    true
+ }
+ 
+-/// Whether the host copies of the title's alias pool share memory as the
++fn a5_placement_fits(used: u64, reserved: u64, bytes: u64, budget: u64) -> bool {
++    used.checked_add(reserved).and_then(|n| n.checked_add(bytes))
++        .is_some_and(|n| n <= budget / 10 * 8)
++}
++
++#[cfg(test)]
++#[test]
++fn a5_optional_placement_cannot_overspend_or_overflow() {
++    assert!(a5_placement_fits(60, 10, 10, 100));
++    assert!(!a5_placement_fits(60, 10, 11, 100));
++    assert!(!a5_placement_fits(u64::MAX, 1, 0, u64::MAX));
++    assert!(!a5_placement_fits(60, u64::MAX, 1, 100));
++}
++
++/// Whether the host copies of the title's alias pool share memory as the
+ /// title's resources share pages (`crate::poolheap`): on a card whose
+ /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+ /// so a card with room keeps a host copy of its own for each resource.
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -744,7 +744,51 @@
+ }
+ 
+ /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+-const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
++const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
++static A5_SNAPSHOT_LIMIT: std::sync::atomic::AtomicUsize =
++    std::sync::atomic::AtomicUsize::new(SNAPSHOT_POOL_KEPT);
++
++fn a5_snapshot_limit(available: Option<u64>) -> usize {
++    match available {
++        Some(n) if n < (768 << 20) => 16 << 20,
++        Some(n) if n < (1536 << 20) => 32 << 20,
++        _ => SNAPSHOT_POOL_KEPT,
++    }
++}
++
++// Only unused snapshot buffers are affected. Live snapshots and GPU
++// resources retain their existing ownership and fence-based retirement.
++fn a5_trim_snapshot_pool(available: Option<u64>) {
++    let limit = a5_snapshot_limit(available);
++    let before = A5_SNAPSHOT_LIMIT.swap(limit, Ordering::Relaxed);
++    if limit >= before {
++        return;
++    }
++    let dropped = {
++        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
++        let mut total: usize = pool.iter().map(|v| v.capacity()).sum();
++        let mut dropped = Vec::new();
++        while total > limit {
++            let Some(v) = pool.pop() else { break };
++            total = total.saturating_sub(v.capacity());
++            dropped.push(v);
++        }
++        dropped
++    };
++    let bytes: usize = dropped.iter().map(|v| v.capacity()).sum();
++    drop(dropped);
++    tracing::info!(limit_mb = limit >> 20, released_mb = bytes >> 20,
++        "local perf A5: pressure-aware idle snapshot pool");
++}
++
++#[cfg(test)]
++#[test]
++fn a5_snapshot_limits_bound_only_idle_capacity() {
++    assert_eq!(a5_snapshot_limit(None), 64 << 20);
++    assert_eq!(a5_snapshot_limit(Some(1536 << 20)), 64 << 20);
++    assert_eq!(a5_snapshot_limit(Some(1000 << 20)), 32 << 20);
++    assert_eq!(a5_snapshot_limit(Some(500 << 20)), 16 << 20);
++}
+ 
+ /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+ /// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
+@@ -755,8 +799,12 @@
+         return;
+     }
+     let dropped = {
+-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+-        pool.push(v);
++        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
++        let limit = A5_SNAPSHOT_LIMIT.load(Ordering::Relaxed);
++        if v.capacity() > limit {
++            return;
++        }
++        pool.push(v);
+         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+         let mut dropped = if pool.len() > 8 {
+             pool.drain(8..).collect::<Vec<_>>()
+@@ -767,7 +815,7 @@
+         let mut i = 0;
+         while i < pool.len() {
+             let next = total.saturating_add(pool[i].capacity());
+-            if next <= SNAPSHOT_POOL_KEPT {
++            if next <= limit {
+                 total = next;
+                 i += 1;
+             } else {
+@@ -1596,15 +1644,17 @@
+ /// The next read of that memory makes a new copy and copies the window
+ /// again. Called before a submission starts, by the thread that submits.
+ pub(crate) fn let_go_idle() {
+-    const IDLE_FRAMES: u64 = 4;
+-    let gone: Vec<Arc<Shadow>> = {
++    const IDLE_FRAMES: u64 = 4;
++    let available = crate::host::available_physical_ram();
++    a5_trim_snapshot_pool(available);
++    let gone: Vec<Arc<Shadow>> = {
+         // Held from the look to the removal: `loose` hands a copy out
+         // under the same lock, so none is handed out in between.
+         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+         if map.is_empty() {
+             return;
+         }
+-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
++        let idle_ms = crate::host::ram_idle_ms(available);
+         // With the card's memory at its target, a window whose copy is in
+         // it goes after the shortest wait, whatever the PC's memory says.
+         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -71,7 +71,26 @@
+ static const UINT64 SMALL_MOST = 128 << 10;
+ 
+ // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
++// Cache the device's size/alignment answers, never textures or heap
++// pieces. The complete descriptor is compared field by field (padding
++// must not participate), and each thread retains at most 64 answers.
++struct AllocationInfoEntry {
++    ID3D12Device* device;
++    D3D12_RESOURCE_DESC desc;
++    D3D12_RESOURCE_ALLOCATION_INFO info;
++};
++static thread_local AllocationInfoEntry info_cache[64] = {};
++
++static bool same_desc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
++    return a.Dimension == b.Dimension && a.Alignment == b.Alignment &&
++        a.Width == b.Width && a.Height == b.Height &&
++        a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels &&
++        a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count &&
++        a.SampleDesc.Quality == b.SampleDesc.Quality && a.Layout == b.Layout &&
++        a.Flags == b.Flags;
++}
++
++static D3D12_RESOURCE_ALLOCATION_INFO query_allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+ #if defined(_MSC_VER) || !defined(_WIN32)
+     return device->GetResourceAllocationInfo(0, 1, desc);
+ #else
+@@ -80,7 +99,23 @@
+ #endif
+ }
+ 
+-// What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
++static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
++    UINT64 key = desc->Width * 0x9e3779b97f4a7c15ULL ^ UINT64(desc->Height) * 0xbf58476d1ce4e5b9ULL ^
++        (UINT64(desc->Format) << 11) ^ (UINT64(desc->MipLevels) << 23) ^ desc->Alignment ^
++        (UINT64(desc->DepthOrArraySize) << 33) ^ (UINT64(desc->Flags) << 41);
++    key ^= key >> 32;
++    key ^= key >> 13;
++    auto& entry = info_cache[key & 63];
++    if (entry.device == device && same_desc(entry.desc, *desc))
++        return entry.info;
++    const auto info = query_allocation_info(device, desc);
++    // Invalid queries are not cached; retain the existing fallback.
++    if (info.SizeInBytes != UINT64_MAX)
++        entry = {device, *desc, info};
++    return info;
++}
++
++// What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
+ // at the default alignment): `desc` then names that alignment, as the placed texture's description
+ // must. Not for a target (the host allows those only the default) nor a texture of several samples.
+ // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
