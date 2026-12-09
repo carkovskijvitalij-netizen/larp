@@ -1,8 +1,8 @@
-name: Local A9 Expanded Windows build
+name: Local A9 NVIDIA DirectX build
 on:
   push:
     branches: [local-a9]
-    paths: ['apply-local-a9-*.py', 'crates/larp-gpu/src/host/a9_ranges.rs', 'crates/larp-gpu/src/host/a9_scatter.rs', 'crates/larp-gpu/src/submitzones/a9_prof.rs', '.github/workflows/local-a9.yml']
+    paths: ['apply-local-a9-*.py', 'crates/larp-gpu/src/host/a9_ranges.rs', 'crates/larp-gpu/src/host/a9_scatter.rs', 'crates/larp-gpu/src/host/a9_scatter.hlsl', 'crates/larp-gpu/src/submitzones/a9_prof.rs', '.github/workflows/local-a9.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,9 +27,19 @@ jobs:
           python apply-local-a8.py
           python apply-local-a9-core.py
           python apply-local-a9-extended.py
+          python apply-local-a9-vendor.py
           git diff --check
           git diff --stat
       - uses: dtolnay/rust-toolchain@stable
+      - name: Locate official Windows SDK DXC
+        shell: pwsh
+        run: |
+          $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -Path $kit -Directory | ForEach-Object {
+            Join-Path $_.FullName 'x64\dxc.exe'
+          } | Where-Object { Test-Path $_ } | Sort-Object | Select-Object -Last 1
+          if (-not $dxc) { throw 'Windows SDK DXC not found' }
+          "LARP_A9_DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Test A9 GPU library
         run: cargo test --locked -p larp-gpu --lib
       - name: Build A9 Core Zen 3
@@ -38,7 +48,7 @@ jobs:
         run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-local-a9-expanded-core-zen3
+          name: larp-local-a9-vendor-core-zen3
           path: target/x86_64-pc-windows-msvc/release/larp.exe
           if-no-files-found: error
           retention-days: 7
@@ -59,7 +69,7 @@ jobs:
         run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-local-a9-expanded-full-zen3
+          name: larp-local-a9-vendor-full-zen3
           path: target/x86_64-pc-windows-msvc/release/larp.exe
           if-no-files-found: error
           retention-days: 7
