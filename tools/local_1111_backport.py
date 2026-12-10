@@ -220,7 +220,7 @@ copy(H+"mapmouse.rs")
 # Keep the old abort behaviour; new map code adds a contextual error.
 one(H+"mapmouse.rs",'crate::hook_return_lost("the map camera hook (mapmouse)");','{ tracing::error!("map camera hook lost its return address"); std::process::abort(); }')
 p=H+"modules/gameinput.rs"
-hunks(p,r"mod haptics|pub fn install_dualsense_triggers|playstation::hooks_enabled|playstation::pads_into|pub\(super\) fn stop_xinput_rumble",5)
+hunks(p,r"mod haptics|pub fn set_dualsense_lightbar|pub fn shutdown|playstation::hooks_enabled|playstation::pads_into|pub\(super\) fn stop_xinput_rumble",5)
 # Keep old input menu handling. Add release of hardware effects on the normal exit.
 after(A+"run.rs",'    println!("title exited with {code}");\n',"    larp_hle::modules::gameinput::shutdown();\n")
 p="crates/larp-hle/Cargo.toml"
