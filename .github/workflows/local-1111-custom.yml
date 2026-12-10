@@ -15,7 +15,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Fetch pinned donor source
+      - name: Fetch pinned donor source (RC.3)
         shell: bash
         run: |
           git fetch --no-tags https://github.com/carkovskijvitalij-netizen/larp.git e142346ef83965c3fccb651859a118b2a3f15e08
