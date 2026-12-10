@@ -213,6 +213,12 @@ for f in ["ps5_rumble.rs","vehicle_notch.rs"]:
 p=L+"lib.rs"
 write(p,read(p)+"\npub mod ps5_rumble;\npub mod vehicle_notch;\n")
 copy(C+"switch.rs")
+# The donor switch helper logs invalid values via tracing.
+before("crates/larp-core/Cargo.toml","tracing-subscriber.workspace = true","tracing.workspace = true\n")
+p="Cargo.lock"
+s=read(p); a=s.index('name = "larp-core"'); b=s.index("[[package]]",a)
+chunk=s[a:b]; assert '"tracing-subscriber",' in chunk and '"tracing",' not in chunk
+write(p,s[:a]+chunk.replace('"tracing-subscriber",','"tracing",\n "tracing-subscriber",')+s[b:])
 after(C+"lib.rs","pub mod i18n;\n","pub mod switch;\n")
 before(H+"runtime.rs","/// Original file of each title image",section(H+"runtime.rs","/// The `SizeOfImage`","/// Original file of each title image"))
 # Map touchpad support (do not replace the existing mouse/keyboard driver).
