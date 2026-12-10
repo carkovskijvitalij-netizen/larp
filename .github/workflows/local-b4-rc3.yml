@@ -23,6 +23,8 @@ jobs:
           git diff --check
           git diff --stat
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - name: Test GPU library
         run: cargo test --locked -p larp-gpu --lib
       - name: Build Zen 3 release
