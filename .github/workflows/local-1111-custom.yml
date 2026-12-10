@@ -1,0 +1,60 @@
+name: Local 1.1.11 Custom Zen 3
+on:
+  push:
+    branches: [local-1.1.11-custom-zen3]
+    paths: ['tools/local_1111_backport.py', 'LOCAL-1111-A3.patch', '.github/workflows/local-1111-custom.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch pinned donor source
+        shell: bash
+        run: |
+          git fetch --no-tags https://github.com/carkovskijvitalij-netizen/larp.git e142346ef83965c3fccb651859a118b2a3f15e08
+          git cat-file -t 0ef11a7f9bc6d7fec6b21563cac09da3394b3fbc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply checked backports and A3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/local_1111_backport.py
+          git apply --check LOCAL-1111-A3.patch
+          git apply LOCAL-1111-A3.patch
+          git diff --check
+          git diff --exit-code 0ef11a7f9bc6d7fec6b21563cac09da3394b3fbc -- crates/larp-gpu/src/pager.rs crates/larp-shader shaders
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Test formats and game settings
+        run: cargo test --locked -p larp-formats -p larp-game --lib
+      - name: Test GPU and HLE libraries
+        run: cargo test --locked -p larp-gpu -p larp-hle --lib
+      - name: Build Zen 3 executable
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - name: Package executable and SHA256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/larp.exe package/larp.exe
+          $hash = (Get-FileHash package/larp.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  larp.exe" | Set-Content -Encoding ascii package/SHA256.txt
+          git diff --binary | Out-File -Encoding utf8 package/applied-backport.diff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-1.1.11-custom-zen3-windows
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
