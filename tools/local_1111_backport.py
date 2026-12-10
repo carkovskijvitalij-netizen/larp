@@ -223,10 +223,15 @@ after(C+"lib.rs","pub mod i18n;\n","pub mod switch;\n")
 before(H+"runtime.rs","/// Original file of each title image",section(H+"runtime.rs","/// The `SizeOfImage`","/// Original file of each title image"))
 # Map touchpad support (do not replace the existing mouse/keyboard driver).
 copy(H+"mapmouse.rs")
+# Preserve the old HUD implementation: RC.3's experimental virtual HUD
+# hook is irrelevant to touchpad navigation and has no counterpart in 1.1.11.
+one(H+"mapmouse.rs", section(H+"mapmouse.rs", "    if larp_gpu::hud_layout::virtual_hud()", "    BASE.store(base, Ordering::Release);"), "")
 # Keep the old abort behaviour; new map code adds a contextual error.
 one(H+"mapmouse.rs",'crate::hook_return_lost("the map camera hook (mapmouse)");','{ tracing::error!("map camera hook lost its return address"); std::process::abort(); }')
 p=H+"modules/gameinput.rs"
 hunks(p,r"mod haptics|pub fn set_dualsense_lightbar|pub fn shutdown|playstation::hooks_enabled|playstation::pads_into|pub\(super\) fn stop_xinput_rumble",5)
+# Reuse the donor's actual touchpad capability query instead of disabling it.
+before(H+"modules/gameinput.rs", "/// Stops rumble and releases DualSense adaptive trigger resistance", section(H+"modules/gameinput.rs", "/// Whether PlayStation capacitive touchpad world-map navigation", "/// Stops rumble and releases DualSense adaptive trigger resistance"))
 # Keep old input menu handling. Add release of hardware effects on the normal exit.
 after(A+"run.rs",'    println!("title exited with {code}");\n',"    larp_hle::modules::gameinput::shutdown();\n")
 p="crates/larp-hle/Cargo.toml"
