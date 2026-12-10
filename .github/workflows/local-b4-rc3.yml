@@ -1,0 +1,44 @@
+name: Local B4 RC.3 Zen 3 Windows build
+on:
+  push:
+    branches: [local-b4-rc3-zen3]
+    paths: ['LOCAL-B4-RC3.patch', '.github/workflows/local-b4-rc3.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply combined RC.3 patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check LOCAL-B4-RC3.patch
+          git apply LOCAL-B4-RC3.patch
+          git diff --check
+          git diff --stat
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test GPU library
+        run: cargo test --locked -p larp-gpu --lib
+      - name: Build Zen 3 release
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver3"
+        run: cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+      - name: Package executable and SHA256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/larp.exe package/larp.exe
+          $hash = (Get-FileHash package/larp.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  larp.exe" | Set-Content -Encoding ascii package/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-1.3.1-rc.3-local-b4-zen3-windows
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
