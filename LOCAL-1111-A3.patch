@@ -1,0 +1,190 @@
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -26,7 +26,7 @@
+ //! (`State::table_lists`), which drops a draw that reads a table nothing
+ //! described: there is no derivation from title memory to fall back on.
+ 
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Mutex, OnceLock};
+ 
+@@ -136,13 +136,75 @@
+     } else {
+         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+     };
+-    let mut at = layout + 24;
+-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
+-    for (class, n) in runs {
+-        for _ in 0..n {
+-            // SAFETY: as above, the layout's words.
+-            let word = unsafe { (at as *const u32).read_unaligned() };
+-            at += 4;
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    let enabled = *ENABLED.get_or_init(|| {
++        let enabled = std::env::var("LARP_A3_LAYOUT_CACHE").ok().as_deref() != Some("0");
++        tracing::info!(enabled, "local perf A3: content-checked descriptor layout cache");
++        enabled
++    });
++    if enabled {
++        let hit = A3_LAYOUTS.with(|cache| {
++            let mut cache = cache.borrow_mut();
++            let i = ((layout >> 4) ^ (layout >> 11)) as usize % cache.len();
++            cache[i].append(layout, count, runs, out)
++        });
++        add(if hit { N::A3LayoutHit } else { N::A3LayoutMiss }, 1);
++    } else {
++        let n = runs.iter().map(|r| r.1 as usize).sum::<usize>();
++        decode_layout(layout, count, runs, (0..n).map(|i| read_layout_word(layout, i)), out);
++    }
++    Some(count)
++}
++
++// Each thread holds at most 16 layouts. A hit compares the actual words
++// as well as the slot count and class runs: reusing a title address or
++// changing its layout cannot return stale entries. No descriptor records,
++// host views or GPU resources are cached by this helper.
++const A3_LAYOUT_SLOTS: usize = 16;
++type LayoutRuns = [(u32, u32); 3];
++#[derive(Default)]
++struct A3Layout {
++    key: Option<(u64, u32, LayoutRuns)>,
++    raw: Vec<u32>,
++    decoded: Vec<u32>,
++}
++
++thread_local! {
++    static A3_LAYOUTS: RefCell<[A3Layout; A3_LAYOUT_SLOTS]> =
++        RefCell::new(std::array::from_fn(|_| A3Layout::default()));
++}
++
++fn read_layout_word(layout: u64, i: usize) -> u32 {
++    // SAFETY: the same layout and run lengths as entries() read before;
++    // title layout words are permitted to be unaligned.
++    unsafe { ((layout + 24 + 4 * i as u64) as *const u32).read_unaligned() }
++}
++
++impl A3Layout {
++    fn append(&mut self, layout: u64, count: u32, runs: LayoutRuns, out: &mut Vec<u32>) -> bool {
++        let key = (layout, count, runs);
++        if self.key == Some(key)
++            && self.raw.iter().enumerate().all(|(i, &word)| read_layout_word(layout, i) == word)
++        {
++            out.extend_from_slice(&self.decoded);
++            return true;
++        }
++        let n = runs.iter().map(|r| r.1 as usize).sum::<usize>();
++        self.raw.clear();
++        self.raw.extend((0..n).map(|i| read_layout_word(layout, i)));
++        self.decoded.clear();
++        decode_layout(layout, count, runs, self.raw.iter().copied(), &mut self.decoded);
++        self.key = Some(key);
++        out.extend_from_slice(&self.decoded);
++        false
++    }
++}
++
++fn decode_layout(layout: u64, count: u32, runs: LayoutRuns, mut words: impl Iterator<Item = u32>, out: &mut Vec<u32>) {
++    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
++    for (class, n) in runs {
++        for _ in 0..n {
++            let word = words.next().expect("layout words match the run lengths");
+             let k = word >> 16 & 0x3FF;
+             if k >= count {
+                 static ONCE: std::sync::Once = std::sync::Once::new();
+@@ -156,11 +218,40 @@
+                 });
+                 continue;
+             }
+-            out.push(k | class << CLASS_SHIFT);
+-        }
+-    }
+-    Some(count)
+-}
++            out.push(k | class << CLASS_SHIFT);
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn a3_layout_cache_checks_contents_count_and_runs() {
++    let mut data = [0u32; 10];
++    data[6] = 2 << 16;
++    data[7] = 5 << 16;
++    data[8] = 3 << 16;
++    let layout = data.as_ptr() as u64;
++    let mut cache = A3Layout::default();
++    let runs = [(SRV, 1), (UAV, 1), (CBV, 1)];
++    let mut out = vec![99];
++    assert!(!cache.append(layout, 8, runs, &mut out));
++    assert_eq!(out, [99, 2, 5 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]);
++    out.clear();
++    assert!(cache.append(layout, 8, runs, &mut out));
++    assert_eq!(out, [2, 5 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]);
++    data[7] = 4 << 16;
++    std::hint::black_box(&data);
++    out.clear();
++    assert!(!cache.append(layout, 8, runs, &mut out));
++    assert_eq!(out, [2, 4 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]);
++    out.clear();
++    assert!(!cache.append(layout, 4, runs, &mut out));
++    assert_eq!(out, [2, 3 | CBV << CLASS_SHIFT]);
++    out.clear();
++    let runs = [(SRV, 2), (UAV, 0), (CBV, 1)];
++    assert!(!cache.append(layout, 8, runs, &mut out));
++    assert_eq!(out, [2, 4, 3 | CBV << CLASS_SHIFT]);
++}
+ 
+ /// The front end's place of the title's array of persistent table objects
+ /// ([`persistent_tables`]): the array's address, its count, the address of
+@@ -201,8 +292,11 @@
+ 
+ impl Persistent {
+     /// The index of the table that begins at `table`.
+-    fn at(&self, table: u64) -> Option<u32> {
+-        let i = self.tables.partition_point(|t| t.start < table);
++    fn at(&self, table: u64) -> Option<u32> {
++        if table < self.low || table > self.high {
++            return None;
++        }
++        let i = self.tables.partition_point(|t| t.start < table);
+         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+     }
+ }
+@@ -346,8 +440,11 @@
+     RootConstants,
+     RootConstantsSame,
+     /// Draws and dispatches dropped for a table nothing described.
+-    Dropped,
+-    /// Fills whose layout has +10 or +12 set.
++    Dropped,
++    /// Content-checked A3 layout cache lookups.
++    A3LayoutHit,
++    A3LayoutMiss,
++    /// Fills whose layout has +10 or +12 set.
+     OddLayouts,
+ }
+ 
+@@ -480,9 +577,16 @@
+ /// Behind the report of the card's time (`LARP_CARD_TIMES`): the counts
+ /// since the last report, `frames` being the frames of that time.
+ pub(crate) fn report(frames: f64) {
+-    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+-    tracing::info!(
+-        "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
+-        text(&since(&SEEN, frames))
+-    );
++    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
++    let v = since(&SEEN, frames);
++    tracing::info!(
++        "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
++        text(&v)
++    );
++    tracing::info!(
++        frames,
++        hit_per_frame = v[N::A3LayoutHit as usize],
++        miss_per_frame = v[N::A3LayoutMiss as usize],
++        "local perf A3: descriptor layout cache"
++    );
+ }
